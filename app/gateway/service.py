@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app import credentials, settings_layers, storable
 from app.events import record_event, record_factory_event
-from app.gateway.pricing import cost_usd
+from app.gateway.pricing import PRICES, SEARCH_INPUT_ALLOWANCE, SEARCH_USD, cost_usd
 from app.gateway.providers import (
     MAX_CALL_S,
     ModelRequest,
@@ -101,6 +101,7 @@ class Gateway:
         route: dict[str, Any] | None = None,
         factory_session_id: int | None = None,
         owner_id: int | None = None,
+        search_only: bool = False,
     ) -> ModelResponse:
         """`factory_session_id`: a call made for building an agent (no project): held against that build's budget.
         `owner_id`: whose connections a route may name when the call has neither a project nor a build (the Setup test)."""
@@ -137,6 +138,10 @@ class Gateway:
             if requested > 0:
                 web_search = WebSearchConfig(max_uses=min(requested, WEB_SEARCH_HARD_CEILING))
 
+        if search_only:
+            if not web_search:
+                raise ProviderError("Web search is disabled")
+            web_search.max_uses = 1
         request = ModelRequest(
             model=route["model"],
             system=system,
@@ -150,9 +155,12 @@ class Gateway:
         )
         hold_id = None
         if not getattr(provider, "free", False):
-            # Estimated worst case for this call: all input uncached, all output tokens used. Web-search fees and
-            # the tokens of search results are in neither this nor cost_usd, so a search call can cost more.
             estimate = cost_usd(route["model"], (len(system) + len(user)) // 3, max_out)
+            if web_search and provider.name == "anthropic":
+                if route["model"] not in PRICES or not route["model"].startswith("claude-"):
+                    raise ProviderError("No token price for this web search model")
+                uses = web_search.max_uses
+                estimate += uses * SEARCH_USD + cost_usd(route["model"], uses * SEARCH_INPUT_ALLOWANCE, 0)
             if factory_session_id is not None:
                 hold_id = self._hold_build_budget(factory_session_id, estimate, role=role)
             else:
@@ -178,16 +186,25 @@ class Gateway:
         call.input_tokens, call.output_tokens = u.input_tokens, u.output_tokens
         call.cache_read_tokens, call.cache_write_tokens = u.cache_read_tokens, u.cache_write_tokens
         call.web_searches = response.web_searches
+        # The subscription and provider-supplied totals are already inclusive. Result tokens are in usage.
+        fee = (round(response.web_searches * SEARCH_USD, 2)
+               if provider.name == "anthropic" and response.cost_usd is None else 0.0)
+        call.web_search_cost_usd = response.web_search_cost_usd = fee
         call.cost_usd = (
             response.cost_usd if response.cost_usd is not None
-            else cost_usd(route["model"], u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens)
+            else round(cost_usd(route["model"], u.input_tokens, u.output_tokens,
+                                u.cache_read_tokens, u.cache_write_tokens) + fee, 10)
         )
+        if response.error:
+            call.ok, call.error = False, storable.clean(credentials.redact(response.error, api_key))[:500]
         call.duration_ms = int((time.monotonic() - started) * 1000)
         self._log(call, hold_id)
         # Backfill what the caller can't otherwise get without re-querying ModelCall (racy under
         # concurrent calls, e.g. the benchmark tab comparing routes).
         response.cost_usd = call.cost_usd
         response.duration_ms = call.duration_ms
+        if response.error:
+            raise ProviderError(call.error)
         return response
 
     def _route_key(self, route: dict[str, Any], project_id: int | None, factory_session_id: int | None,

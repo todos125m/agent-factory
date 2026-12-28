@@ -10,6 +10,7 @@ from app.db import get_session
 from app.errors import not_found, refused
 from app.events import record_event
 from app.models import LearningTrace, MemoryCategory, MemoryItem, ModelCall, Project, RunEvent, Task, User
+from app.gateway.service import held_usd
 from app.schemas import (
     LearningTraceOut, MemoryItemCreate, MemoryItemOut, ModelCallOut, ProjectCreate, ProjectOut,
     ProjectPauseUpdate, ProjectStageUpdate, RunEventOut, UsageOut,
@@ -94,12 +95,16 @@ def project_usage(project_id: int, session: Session = Depends(get_session), me: 
             func.coalesce(func.sum(ModelCall.output_tokens), 0),
             func.coalesce(func.sum(ModelCall.cache_read_tokens), 0),
             func.coalesce(func.sum(ModelCall.cost_usd), 0.0),
+            func.coalesce(func.sum(ModelCall.web_searches), 0),
+            func.coalesce(func.sum(ModelCall.web_search_cost_usd), 0.0),
         ).where(ModelCall.project_id == project_id)
     ).one()
     budget = settings_layers.resolve(session, project_id=project_id)["budget"]["project_usd"]
     return UsageOut(
         calls=row[0], input_tokens=row[1], output_tokens=row[2], cache_read_tokens=row[3],
-        cost_usd=round(float(row[4]), 6), budget_usd=float(budget),
+        cost_usd=round(float(row[4]), 10), budget_usd=float(budget),
+        web_searches=row[5], web_search_cost_usd=round(float(row[6]), 6),
+        held_usd=round(held_usd(session, project_id=project_id), 6),
     )
 
 

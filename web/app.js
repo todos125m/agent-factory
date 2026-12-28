@@ -1342,7 +1342,10 @@ function renderProjectDetail(root, projectId){
     if (task.status === 'RUNNING' || task.status === 'WAITING') row.appendChild(runPanel(task));
     // Not shown while RUNNING: a redo loop (COMPLETED -> READY -> RUNNING) keeps the old output
     // until this run finishes, and showing it next to the "اجرا" button would look like a fresh result.
-    if (task.output && task.status !== 'RUNNING') row.appendChild(outputBox(task.output));
+    if (task.output && task.status !== 'RUNNING'){
+      var completed = events.slice().reverse().find(function(e){ return e.type === 'task.completed' && e.task_id === task.id; });
+      row.appendChild(outputBox(task.output, completed && completed.payload));
+    }
     return row;
   }
 
@@ -1391,6 +1394,12 @@ function renderProjectDetail(root, projectId){
     if (s.kind === 'observation'){
       if (p.refused) return (p.tool || '') + ' · ' + lbl('rrefused', p.refused);
       if (p.error) return lbl('treason', p.error);
+      if (p.tool === 'web_search' && p.result){
+        var r = p.result;
+        if (r.error) return t('obs.web_search') + ' · ' + lbl('tstate', p.state) + ' — ' + r.error;
+        return t('obs.web_search') + ' · ' + fmtNum(r.searches) + ' · ' + fmtMoney(r.cost_usd)
+          + ' — ' + r.summary;
+      }
       return (p.tool || '') + ' · ' + lbl('tstate', p.state) + (p.result ? ' — ' + JSON.stringify(p.result).slice(0, 300) : '');
     }
     if (s.kind === 'question') return p.text || '';
@@ -1454,7 +1463,16 @@ function renderProjectDetail(root, projectId){
         tools: run.tool_calls, max_tools: run.limits.max_tool_calls})}));
       var steps = el('ol', {class:'run-steps'});
       run.steps.forEach(function(s){
-        steps.appendChild(el('li', {}, el('b', {text: lbl('rstep', s.kind) + ': '}), runStepText(s)));
+        var row = el('li', {}, el('b', {text: lbl('rstep', s.kind) + ': '}), runStepText(s));
+        var p = s.payload || {};
+        if (s.kind === 'observation' && p.tool === 'web_search' && p.result){
+          (p.result.sources || []).forEach(function(source){
+            if (!/^https?:\/\//i.test(source.url)) return;
+            row.appendChild(el('div', {}, el('a', {href:source.url, target:'_blank', rel:'noopener noreferrer',
+              text:(source.title ? source.title + ' · ' : '') + source.url})));
+          });
+        }
+        steps.appendChild(row);
       });
       if (run.steps.length) holder.appendChild(steps);
 
@@ -1499,15 +1517,56 @@ function renderProjectDetail(root, projectId){
     return el('span', {class:'chip ev-' + String(type).toLowerCase(), text: lbl('evidence', type)});
   }
 
-  function outputBox(output){
+  function sourceDetail(link){
+    var item = el('div', {class:'source-detail'});
+    var heading = el('div', {class:'row'}, el('bdi', {dir:'ltr', text:link.host}),
+      el('small', {class:'muted', text:lbl('sourceTier', link.tier)}));
+    item.appendChild(heading);
+    if (link.observed && /^https?:\/\//i.test(link.url)){
+      item.appendChild(el('a', {href:link.url, target:'_blank', rel:'noopener noreferrer',
+        dir:'auto', text:link.title || link.url}));
+      if (link.title) item.appendChild(el('small', {class:'muted source-address', tabindex:'0', dir:'ltr', text:link.url}));
+    } else item.appendChild(el('span', {dir:'ltr', text:link.url}));
+    if (link.page_age) item.appendChild(el('small', {class:'muted', text:t('source.updated', {date:'\u2066' + link.page_age + '\u2069'})}));
+    if (link.excerpt) item.appendChild(el('blockquote', {dir:'auto', text:link.excerpt}));
+    if (link.conflicting_excerpt && link.conflicting_excerpt !== link.excerpt){
+      item.appendChild(el('blockquote', {dir:'auto', text:link.conflicting_excerpt}));
+    }
+    item.appendChild(el('small', {text:lbl('sourceStatus', link.status)}));
+    return item;
+  }
+
+  function outputBox(output, completion){
     var box = el('div', {class:'stack', style:'margin-top:8px'});
+    if (completion && completion.structured){
+      box.appendChild(el('pre', {class:'structured-output', dir:'auto', text:JSON.stringify(output, null, 2)}));
+      return box;
+    }
     if (output.summary) box.appendChild(el('p', {}, el('b', {text:t('output.summary')}), output.summary));
-    if (output.findings && output.findings.length){
-      var list = el('div', {class:'stack', style:'gap:6px'});
-      output.findings.forEach(function(f){
-        list.appendChild(el('div', {class:'row', style:'align-items:flex-start;gap:8px'},
-          evidenceChip(f.type),
-          el('span', {}, el('b', {text:f.claim}), el('small', {class:'muted', text:' — ' + f.basis}))));
+    if (Array.isArray(output.findings) && output.findings.length){
+      var audit = completion && completion.evidence;
+      var reviews = audit ? audit.reviews : [];
+      var supported = reviews.filter(function(r){ return r.status === 'supported'; }).length;
+      var list = el('section', {class:'evidence-list', 'aria-label':t('source.title')});
+      var head = el('div', {class:'evidence-head'}, el('strong', {text:t('source.title')}),
+        el('span', {text:audit ? t('source.count', {n:fmtNum(supported), total:fmtNum(output.findings.length)}) : t('source.legacy')}));
+      list.appendChild(head);
+      if (audit) list.appendChild(el('small', {class:'muted', text:t('source.checked', {time:fmtTime(audit.checked_at)})}));
+      output.findings.forEach(function(f, index){
+        var review = reviews[index];
+        var status = review ? review.status : 'legacy';
+        var details = el('details', {class:'evidence-item is-' + status});
+        var summary = el('summary', {}, el('span', {class:'evidence-claim', dir:'auto', text:f.claim}),
+          el('span', {class:'evidence-meta'}, !review && f.type === 'FACT' ? null : evidenceChip(f.type),
+            el('span', {class:'evidence-reason', text:lbl('sourceStatus', status)})));
+        details.appendChild(summary);
+        if (review) review.links.forEach(function(link){ details.appendChild(sourceDetail(link)); });
+        var basis = String(f.basis || '').replace(/ \[downgraded from FACT: [^\]]+\]$/, '');
+        if (basis && !(review && review.links.some(function(link){ return link.url === basis; }))){
+          details.appendChild(el('p', {class:'muted evidence-basis'}, t('source.basis') + ' ', el('bdi', {text:basis})));
+        }
+        if (status !== 'supported') details.appendChild(el('small', {class:'muted', text:t('source.hint')}));
+        list.appendChild(details);
       });
       box.appendChild(list);
     }
@@ -1589,7 +1648,9 @@ function renderProjectDetail(root, projectId){
     ));
     panel.appendChild(el('div', {class:'grid grid-2'},
       el('div', {class:'card stat'}, el('b', {text: fmtNum(usage.input_tokens)}), el('span', {text:t('usage.input_tokens')})),
-      el('div', {class:'card stat'}, el('b', {text: fmtNum(usage.output_tokens)}), el('span', {text:t('usage.output_tokens')}))
+      el('div', {class:'card stat'}, el('b', {text: fmtNum(usage.output_tokens)}), el('span', {text:t('usage.output_tokens')})),
+      el('div', {class:'card stat'}, el('b', {text: fmtNum(usage.web_searches) + ' · ' + fmtMoney(usage.web_search_cost_usd)}), el('span', {text:t('usage.search_fee')})),
+      el('div', {class:'card stat'}, el('b', {text: fmtMoney(usage.held_usd)}), el('span', {text:t('usage.held')}))
     ));
   }
 
@@ -3304,7 +3365,7 @@ function renderObservability(root){
         return el('tr', {},
           el('td', {text: c.role}), el('td', {text: c.provider}), el('td', {text: c.model}),
           el('td', {text: fmtNum(c.input_tokens)}), el('td', {text: fmtNum(c.output_tokens)}),
-          el('td', {text: fmtNum(c.web_searches)}),
+          el('td', {text: fmtNum(c.web_searches) + (c.web_search_cost_usd == null ? '' : ' · ' + fmtMoney(c.web_search_cost_usd))}),
           el('td', {text: fmtMoney(c.cost_usd)}),
           el('td', {}, c.ok ? el('span', {class:'chip', text:t('obs.ok')}) : el('span', {class:'chip risk-high', text:t('obs.failed')})),
           el('td', {text: fmtTime(c.created_at)}));

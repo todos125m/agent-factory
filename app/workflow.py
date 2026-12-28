@@ -404,6 +404,34 @@ def approved_version(db: Session, workflow: Workflow) -> WorkflowVersion | None:
 # ---------- run: the approved version becomes the project's tasks ----------
 
 
+def _check_pin(node: dict[str, Any], agent: Agent) -> None:
+    if agent.version != node["version"] or (node.get("pin") and node["pin"] != fingerprint(agent)):
+        raise AppError(409, "agent_version_changed", f"'{agent.name}' no longer matches the approved agent",
+                       node=node["id"], agent=agent.name, pinned=node["version"], active=agent.version)
+
+
+def execution_role(db: Session, owner_id: int, task: Task, agent: Agent) -> str:
+    """Recheck the approved node at dispatch. Task input is a locator, never a source of model settings."""
+    ref = (task.input or {}).get("workflow")
+    if not isinstance(ref, dict) or not {"id", "version", "node", "agent_version"} <= ref.keys():
+        return agent.model_role
+    version = None
+    if all(type(ref[k]) is int and 0 < ref[k] <= 2**31 - 1 for k in ("id", "version")):
+        version = db.scalar(select(WorkflowVersion).join(Workflow).where(
+            Workflow.owner_id == owner_id, Workflow.id == ref["id"],
+            WorkflowVersion.version == ref["version"], WorkflowVersion.approved_at.is_not(None)))
+    nodes = {n["id"]: n for n in version.nodes} if version else {}
+    node = nodes.get(ref["node"]) if isinstance(ref["node"], str) else None
+    if not node or node["type"] != "agent" or node["agent"] != agent.name or node["version"] != ref["agent_version"]:
+        raise AppError(409, "agent_version_changed", "Task does not match an approved workflow node",
+                       agent=agent.name, pinned=ref["agent_version"], active=agent.version)
+    _check_pin(node, agent)
+    for edge in version.edges:
+        if edge["kind"] == "model" and edge["to"]["node"] == node["id"]:
+            return nodes[edge["from"]["node"]]["role"]
+    return agent.model_role
+
+
 def plan_of(db: Session, owner: User, version: WorkflowVersion) -> tuple[PlanIn, list[dict[str, Any]]]:
     """The manager's plan form of a workflow version, and per step its node. Agents are re-resolved now: a pinned
     version that is no longer what is active is refused (the workflow must be re-pinned), not run silently."""
@@ -416,10 +444,8 @@ def plan_of(db: Session, owner: User, version: WorkflowVersion) -> tuple[PlanIn,
     steps = []
     for n in agents:
         known = registry.agent_for(db, n["agent"], owner.id)
-        if known is not None and (known.version != n["version"] or (n.get("pin") and n["pin"] != fingerprint(known))):
-            raise AppError(409, "agent_version_changed",
-                           f"'{n['agent']}' is version {known.version} now; the workflow pins version {n['version']}",
-                           node=n["id"], agent=n["agent"], pinned=n["version"], active=known.version)
+        if known is not None:
+            _check_pin(n, known)
         steps.append(PlanStepIn(title=n.get("title") or n["agent"], agent=n["agent"],
                                 goal=(n.get("task") or "").strip() or "Work from the mapped results of the earlier tasks.",
                                 depends_on=sorted(depends[n["id"]])))

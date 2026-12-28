@@ -351,6 +351,9 @@ class InboxItem(BaseModel):
 
 
 class UsageOut(BaseModel):
+    web_searches: int
+    web_search_cost_usd: float
+    held_usd: float
     calls: int
     input_tokens: int
     output_tokens: int
@@ -418,6 +421,7 @@ class ModelCallOut(ORM):
     cache_read_tokens: int
     cache_write_tokens: int
     web_searches: int
+    web_search_cost_usd: float | None
     cost_usd: float
     duration_ms: int
     ok: bool

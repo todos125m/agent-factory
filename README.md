@@ -6,6 +6,8 @@ how the problem was solved.
 
 Full design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
+[نقشهٔ راه محصول، اولویت‌ها و معیارهای پذیرش](docs/PRODUCT_ROADMAP_FA.md)
+
 ```text
 USER → MODE → ORCHESTRATOR → TASK GRAPH → AGENT → MODEL → TOOLS → RESULT → REVIEW → MEMORY → USER
                                   ↑                         │
@@ -22,7 +24,7 @@ USER → MODE → ORCHESTRATOR → TASK GRAPH → AGENT → MODEL → TOOLS → 
 | 2 — Manager | Planner, approval gate, mode engine | ✅ (learning trace UX pending) |
 | 3 — Agent Registry | Agent schema, capabilities, tools, permissions, versions | ✅ (base) |
 | Agent Blueprint | Mandatory 14-section standard (`docs/AGENT_BLUEPRINT.md`), schema validator, guided interview | ✅ |
-| 4 — First Agents | Research, Customer, Strategy, Product; task execution (`/tasks/{id}/run`) | ✅ (base — no tools yet) |
+| 4 — First Agents | Research, Customer, Strategy, Product; direct and bounded runs | ✅ Web search on supported routes and project memory search |
 | 5 — Model Gateway | Provider abstraction, routing, cost tracking | ✅ (Anthropic, claude_account, Ollama, OpenAI) |
 | 6 — Builder + Reviewer | GitHub, coding worker, PR, review loop | |
 | 7 — Memory | Project state, decisions, retrieval, learning memory | ✅ (base — recency retrieval, no embeddings/pgvector yet) |
@@ -113,9 +115,19 @@ fixed to `["runevent"]`), reasoning from `context.task_context` only — no tool
 specialist shares the `task-execution` skill (the `/run` output shape) and `evidence` (FACT/INFERENCE/
 HYPOTHESIS, never invented sources), plus one domain skill (`research-method`, `customer-voice`,
 `strategy-framing`, `product-definition`). The web panel shows an «اجرا» button on `RUNNING` tasks and
-renders the result with evidence chips per finding. A deterministic guard downgrades a FACT to INFERENCE,
-with a note in its basis, when it cites no URL or only lowest-tier sources (blogs, forums, social, unknown
-sites); tiers come from domain rules in `registry/source_tiers.yaml` (`app/sources.py`), no model calls.
+renders an expandable evidence review for each finding. The server keeps a FACT only when a tier 1 or 2 URL
+in its basis matches a native search citation from this execution and the claim matches a sentence in that
+excerpt. Whitespace and final periods are normalized. A numeric disagreement in otherwise identical wording
+triggers review. Unsupported facts become INFERENCE. No inference or hypothesis is automatically promoted.
+
+The review covers standard task findings, including direct and bounded runs. Custom schemas are shown separately.
+The provider's [citation fields](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#citations)
+provide the excerpt and URL. A page date appears when reported. Routes without citation metadata, including
+plain CLI summaries, cannot establish a FACT. The check does not fetch arbitrary URLs, verify whole documents,
+or resolve translations, general contradictions or whether a quoted source itself is correct.
+The panel marks older results as unchecked. See `app/sources.py`, `registry/source_tiers.yaml` and
+`tests/test_evidence.py`. To exercise the panel offline install `playwright-core` in your test environment,
+set `CHROME_PATH` to a Chrome executable and run `node tests/ui/evidence.cjs` from the repository root.
 
 ## Phase 7 API — Memory
 
@@ -169,12 +181,32 @@ which question comes next and how answers become a blueprint are pure code. The 
 
 Agents and skills are defined as files in `registry/` and synced at startup.
 Model calls go through `app/gateway` (role → provider/model from settings, every call logged with tokens and
-cost). Before a paid call runs, its estimated worst case (its prompt as input plus every output token; web-search
-fees and the tokens of search results are not priced in) is checked against the task's and the project's budgets
+cost). Before a paid call runs, the gateway checks its estimate (prompt, maximum output and, for Anthropic
+web search, fees plus a result-token allowance) against the task's and the project's budgets
 together with the paid calls already in flight, and held while it runs: calls started at the same time are
 checked against one another, a refusal is `budget.exceeded` (402), and a hold left by a process that stopped
 mid-call stops counting after `HOLD_TTL`. Nothing (no transaction, no SQLite write lock) stays open while a model
 runs. `app/context.py` builds the smallest prompt a call needs.
+
+### Web search billing and execution
+
+The [Claude API rate](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#usage-and-pricing)
+is $0.01 per successful search. Result tokens are part of reported input usage. The gateway counts them once.
+It reserves the maximum search fees plus an estimated 8,192 input tokens per allowed search. Result sizes
+vary and actual spend can exceed this estimate. Unknown paid Anthropic search model prices are refused.
+The Claude Code subscription route has zero incremental API spend in this ledger. Its turn limit is approximate.
+The OpenAI Chat Completions and Ollama routes do not implement search.
+
+The `usage` endpoint shows `held_usd` separately from `cost_usd`. The latter includes `web_search_cost_usd`.
+Migration `0012_search_fees` leaves old calls unchanged with a null fee. Historical totals are not recalculated.
+For a bounded run grant the agent `web_search` and `network`, then select a supported model route.
+Each approved tool call sends only a public query and a fixed prompt. The Claude API receives `max_uses=1`.
+The run counts attempts against both its tool budget and `budget.max_web_searches`. Zero disables search.
+Step-by-step runs and external API searches wait for owner approval. A provider reporting no search produces
+a failed observation. See `tests/test_runtime_web.py` and `tests/test_search_billing.py`.
+
+The opt-in smoke test uses the local Claude Code subscription for one public query. In PowerShell run
+`$env:FACTORY_LIVE_SEARCH="1"` then `python -m pytest tests/test_runtime_web.py::test_live_public_search`.
 
 ### Interaction policy, quality target, reply language (settings layers)
 
@@ -333,7 +365,7 @@ dependency edges, so nothing that depends on it starts; once the agent is regist
 A RUNNING task can be run step by step (`app/runtime.py`): a run snapshots its limits (steps, tool calls, time,
 failures), interaction policy, the agent's permissions and tools; a worker (`app/worker.py`) claims it with a lease and
 asks the agent's model for ONE action per step — finish, use a tool, or ask the owner — and code decides. A tool runs
-only if the tool gateway implements it (today `memory_search`, read-only), the agent has it, its permission is granted
+only if the tool gateway implements it (currently `memory_search` and `web_search`), the agent has it, its permission is granted
 and its input is valid; under `step_by_step` the owner approves each tool action first. Tool output and the owner's
 answers reach the model as data, never as instructions. Waiting on the owner holds no worker and no transaction; the
 answer continues the same run. Every stop has a reason (`step_limit`, `time_limit`, `tool_limit`, `budget_exhausted`,

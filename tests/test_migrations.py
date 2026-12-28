@@ -36,6 +36,20 @@ def test_an_empty_database_gets_exactly_the_models_schema_and_a_rerun_changes_no
     assert _diff(engine) == []
 
 
+def test_search_fee_upgrade_preserves_old_bills(engine):
+    _upgrade_to(engine, "0011_agent_output_schema")
+    with engine.begin() as c:
+        c.execute(text(
+            "INSERT INTO model_calls (role, provider, model, input_tokens, output_tokens, cache_read_tokens, "
+            "cache_write_tokens, web_searches, cost_usd, duration_ms, ok, created_at) VALUES "
+            "('research', 'anthropic', 'claude-sonnet-5', 100, 200, 0, 0, 2, 0.0022, 310, true, CURRENT_TIMESTAMP)"
+        ))
+    migrate(engine)
+    with engine.connect() as c:
+        assert c.execute(text("SELECT web_searches, cost_usd, web_search_cost_usd FROM model_calls")).one() == (
+            2, 0.0022, None)
+
+
 def test_a_database_from_before_login_keeps_its_rows_and_its_owner(engine):
     """The owner's database as PR1 left it (made by create_all, so no migration history): every account becomes
     claimable once, the first is the admin and owns the workspaces, and nothing is lost."""

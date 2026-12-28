@@ -13,7 +13,7 @@ from app import context, memory, preferences, registry, settings_layers, sources
 from app.errors import AppError
 from app.events import record_event
 from app.gateway.service import Gateway
-from app.models import Agent, Project, RiskLevel, RunEvent, Task, TaskDependency, TaskStatus
+from app.models import Agent, Project, RiskLevel, RunEvent, Task, TaskDependency, TaskStatus, utcnow
 from app.pause import check_task_move, commit_unless_paused, lock_project, lock_task, refuse_if_paused
 from app.state_machine import TransitionError
 
@@ -116,29 +116,26 @@ class TaskRunOut(storable.StorableOut):
     next: str
 
 
-def _fact_downgrade(basis: str) -> tuple[str, list[str]] | None:
-    """Why a FACT with this basis can't stay a FACT (reason, cited hosts), or None if it can."""
-    urls = sources.cited_urls(basis)
-    if not urls:
-        return "no_url", []
-    hosts = [sources.url_host(u) for u in urls]
-    if all(sources.host_tier(h) == sources.LOWEST_TIER for h in hosts):
-        return "low_tier_sources", list(dict.fromkeys(h or u for h, u in zip(hosts, urls)))
-    return None
+class ReviewedResult(TaskRunOut):
+    # Kept out of the model schema. Only the server populates this field.
+    evidence: dict[str, Any]
 
 
-def _apply_evidence_guard(session: Session, project_id: int, task: Task, result: TaskRunOut) -> TaskRunOut:
-    """Deterministic guard (owner's directive): a FACT is only as good as its source. A finding typed
-    FACT is downgraded to INFERENCE, with a note in its basis, when it cites no http(s) URL or when
-    every URL it cites is lowest tier — blog, forum, social or unknown site (app/sources.py, rules in
-    registry/source_tiers.yaml). The model's own evidence labels are advisory, this check is not."""
+def _apply_evidence_guard(session: Session, project_id: int, task: Task, result: TaskRunOut,
+                          observed: list[dict]) -> ReviewedResult:
+    """Evaluate each finding against provider evidence from this execution only."""
     details: list[dict[str, Any]] = []
     findings = []
+    reviews = []
     for finding in result.findings:
-        if finding.type == "FACT" and (downgrade := _fact_downgrade(finding.basis)):
-            reason, hosts = downgrade
-            note = ("no source URL cited" if reason == "no_url"
-                    else f"only low-tier sources (blog/forum/unknown): {', '.join(hosts[:5])}")
+        review = sources.review(finding.claim, finding.basis, observed)
+        reason = review["status"]
+        reviews.append({**review, "original_type": finding.type})
+        if finding.type == "FACT" and reason != "supported":
+            hosts = list(dict.fromkeys(link["host"] for link in review["links"]))
+            note = {"no_url": "no source URL cited",
+                    "low_tier_sources": f"only low-tier sources (blog/forum/unknown): {', '.join(hosts[:5])}"
+                    }.get(reason, reason.replace("_", " "))
             finding = finding.model_copy(update={
                 "type": "INFERENCE",
                 "basis": f"{finding.basis} [downgraded from FACT: {note}]",
@@ -148,7 +145,8 @@ def _apply_evidence_guard(session: Session, project_id: int, task: Task, result:
     if details:
         record_event(session, project_id, "evidence.downgraded", task.id,
                      claims=[d["claim"] for d in details], details=details)
-    return result.model_copy(update={"findings": findings})
+    return ReviewedResult(**{**result.model_dump(), "findings": findings},
+                          evidence={"checked_at": utcnow().isoformat(), "reviews": reviews})
 
 
 def manager_agent(session: Session) -> Agent:
@@ -464,6 +462,7 @@ def run_task(session: Session, gateway: Gateway, project: Project, task: Task) -
     if task.status is not TaskStatus.RUNNING:
         raise TransitionError(f"Task must be RUNNING to execute it (currently {task.status.value})")
     from app.runtime import active_run  # local: app/runtime.py imports this module
+    from app.workflow import execution_role
 
     if active_run(session, task) is not None:
         raise AppError(409, "run_exists", "This task has an open step-by-step run; it finishes the task")
@@ -480,7 +479,8 @@ def run_task(session: Session, gateway: Gateway, project: Project, task: Task) -
     system = context.system_prompt(session, agent, agent.skills)
     user = context.task_context(session, task, settings=task_settings)
     response = gateway.call(
-        agent.model_role, system=system, user=user, project_id=project.id, task_id=task.id, agent=agent.name,
+        execution_role(session, project.owner_id, task, agent), system=system, user=user,
+        project_id=project.id, task_id=task.id, agent=agent.name,
         tools=agent.tools, permissions=agent.permissions,
         json_schema=TaskRunOut.model_json_schema(),
     )
@@ -488,7 +488,7 @@ def run_task(session: Session, gateway: Gateway, project: Project, task: Task) -
         result = TaskRunOut.model_validate(response.data)
     except ValidationError as e:
         raise ManagerError(f"invalid task output: {e}") from e
-    result = _apply_evidence_guard(session, project.id, task, result)
+    result = _apply_evidence_guard(session, project.id, task, result, response.sources)
 
     # The result is staged first and the task itself is not touched yet: the lock below flushes what is staged (the
     # write lock on SQLite) and the task is read again under it, so what happened to it during the call is seen before

@@ -165,3 +165,9 @@ def test_a_column_longer_on_the_server_than_in_the_models_is_never_shrunk(pg_eng
             "select character_maximum_length from information_schema.columns "
             "where table_schema = current_schema() and table_name = 'learning_traces' and column_name = 'concept'"
         )) == 500
+
+
+def test_postgres_search_fee_upgrade(pg_engine):
+    from tests.test_migrations import test_search_fee_upgrade_preserves_old_bills
+
+    test_search_fee_upgrade_preserves_old_bills(pg_engine)
