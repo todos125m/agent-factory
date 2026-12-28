@@ -67,6 +67,9 @@ class ModelResponse:
     cost_usd: float | None = None  # overrides the gateway's pricing-table estimate when set (e.g. subscription calls)
     duration_ms: int | None = None  # filled in by Gateway.call() after the request completes
     web_searches: int = 0  # number of web searches the provider actually ran for this call
+    web_search_cost_usd: float = 0.0
+    sources: list[dict[str, str]] = field(default_factory=list)
+    error: str | None = None  # a response can be unusable and still have paid usage
 
 
 class ProviderError(RuntimeError):
@@ -122,21 +125,35 @@ class AnthropicProvider:
             }]
 
         response = self._get_client(request.api_key).messages.create(**kwargs)
-        if response.stop_reason == "refusal":
-            raise ProviderError("model refused the request")
         text = "".join(b.text for b in response.content if b.type == "text")
-        web_searches = sum(1 for b in response.content if b.type == "server_tool_use" and b.name == "web_search")
         u = response.usage
+        results = [b.content for b in response.content if b.type == "web_search_tool_result" and hasattr(b, "content")]
+        reported = getattr(getattr(u, "server_tool_use", None), "web_search_requests", None)
+        attempts = sum(1 for b in response.content if b.type == "server_tool_use" and b.name == "web_search")
+        successes = [items for items in results if isinstance(items, list)]
+        web_searches = reported if reported is not None else attempts
+        if results and len(results) >= attempts:
+            # Error blocks can accompany an HTTP 200. They are never billable.
+            web_searches = min(web_searches, len(successes)) if reported is not None else len(successes)
+        # Only native citation metadata may supply evidence. Text written by the model is never a quote.
+        from app.sources import provider_sources
+        sources = provider_sources(successes, response.content) if web_searches else []
         usage = Usage(
             input_tokens=u.input_tokens,
             output_tokens=u.output_tokens,
             cache_read_tokens=u.cache_read_input_tokens or 0,
             cache_write_tokens=u.cache_creation_input_tokens or 0,
         )
-        data = json.loads(text) if request.json_schema and response.stop_reason != "max_tokens" else None
+        error = "model refused the request" if response.stop_reason == "refusal" else None
+        data = None
+        if request.json_schema and not error and response.stop_reason != "max_tokens":
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                error = "model returned invalid JSON"
         return ModelResponse(
             text=text, usage=usage, model=response.model, data=data, stop_reason=response.stop_reason,
-            web_searches=web_searches,
+            web_searches=web_searches, sources=sources, error=error,
         )
 
 

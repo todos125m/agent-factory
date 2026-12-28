@@ -134,12 +134,12 @@ def test_fact_backed_only_by_a_blog_survey_is_downgraded(client, session_factory
     "https://apps.apple.com/us/app/x/id1",  # tier 2 only
     "https://medium.com/@x/y and https://www.oecd.org/x",  # a blog plus one tier-1 source
 ])
-def test_fact_with_a_better_than_lowest_source_stays_a_fact(client, session_factory, project, basis):
+def test_domain_tier_alone_cannot_confirm_a_fact(client, session_factory, project, basis):
     findings, events = _run_with_findings(client, session_factory, project, [
         {"claim": "c", "type": "FACT", "basis": basis},
     ])
-    assert findings[0] == {"claim": "c", "type": "FACT", "basis": basis}
-    assert events == []
+    assert findings[0]["type"] == "INFERENCE"
+    assert events[0]["payload"]["details"][0]["reason"] == "not_observed"
 
 
 def test_no_url_downgrade_keeps_its_reason(client, session_factory, project):

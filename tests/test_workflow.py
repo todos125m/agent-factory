@@ -68,7 +68,7 @@ def test_a_new_workflow_is_empty_and_says_what_is_missing(client):
     assert codes(w) == ["no_agent"] and not w["can_approve"]
     names = {(a["name"], a["version"]) for a in w["catalog"]["agents"]}
     assert ("researcher", 2) in names and ("manager", 1) not in {n for n in names if n[0] == "nobody"}
-    assert w["catalog"]["implemented_tools"] == ["memory_search"] and "web_search" in w["catalog"]["tools"]
+    assert w["catalog"]["implemented_tools"] == ["memory_search", "web_search"] and "web_search" in w["catalog"]["tools"]
     assert w["catalog"]["output_fields"]["findings"] == "list"
 
 
@@ -212,7 +212,7 @@ def test_tool_edges_need_the_tool_its_permission_and_an_implementation(client):
     got = codes(save(client, ok, tool_graph("runner", 1, "deploy")).json())
     assert got == ["tool_unknown"]  # the agent doesn't have it
     got = codes(save(client, client.get(f"/workflows/{w['id']}").json(), tool_graph("researcher", 2, "web_search")).json())
-    assert got == ["tool_unavailable"]  # it has it and may use it, but no Tool Gateway implements it yet
+    assert got == []  # researcher has the tool and the network permission
 
 
 def test_knowledge_and_model_edges(client):

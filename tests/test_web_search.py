@@ -291,7 +291,7 @@ def test_fact_without_url_is_downgraded_to_inference_and_flagged(client, session
     app.dependency_overrides.pop(get_gateway, None)
 
 
-def test_fact_with_a_trusted_source_url_is_not_downgraded(client, session_factory, project):
+def test_unobserved_url_on_trusted_domain_is_downgraded(client, session_factory, project):
     pid, tid = _start_researcher_task(client, session_factory, project)
     result = {**BASE_RESULT, "findings": [
         {"claim": "X grew 40%", "type": "FACT", "basis": "https://www.census.gov/report"},
@@ -301,11 +301,12 @@ def test_fact_with_a_trusted_source_url_is_not_downgraded(client, session_factor
     r = client.post(f"/projects/{pid}/tasks/{tid}/run")
     assert r.status_code == 200, r.text
     finding = r.json()["task"]["output"]["findings"][0]
-    assert finding["type"] == "FACT"
-    assert finding["basis"] == "https://www.census.gov/report"
+    assert finding["type"] == "INFERENCE"
+    assert "https://www.census.gov/report" in finding["basis"]
+    assert r.json()["task"]["output"]["evidence"]["reviews"][0]["status"] == "not_observed"
 
     events = [e["type"] for e in client.get(f"/projects/{pid}/events").json()]
-    assert "evidence.downgraded" not in events
+    assert "evidence.downgraded" in events
     app.dependency_overrides.pop(get_gateway, None)
 
 
